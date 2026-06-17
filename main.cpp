@@ -51,6 +51,7 @@
 #include <iostream>
 
 #include "camera.h"
+#include "video_source.h"
 #include "recorder.h"
 #include "mp4_recorder.h"
 #include "dynamics.h"
@@ -98,6 +99,8 @@ struct Cfg {
     std::string camMatch;            // "" = first available; substring match against
                                      // device name / model / uniqueID (macOS only).
                                      // e.g. "phone" picks Continuity Camera.
+    std::string videoPath;           // --video FILE: play a movie file through the
+                                     // feedback engine (looped) instead of a camera.
     // MP4 recorder knobs (parallel to the EXR recorder, separate codec path).
     std::string mp4OutDir;           // "" = ~/Movies/CrutchfieldMachine
     std::string ffmpegPath;          // "" = auto-detect homebrew → /usr/local → PATH
@@ -245,6 +248,9 @@ static Cfg parse_cli(int argc, char** argv) {
         }
         else if (eq("--camera")) {
             if (i+1 < argc && argv[i+1][0] != '-') c.camMatch = next();
+        }
+        else if (eq("--video")) {
+            if (i+1 < argc && argv[i+1][0] != '-') c.videoPath = next();
         }
         else if (eq("--list-cameras")) {
             Camera::listDevices();
@@ -750,7 +756,9 @@ struct State {
     // distinct distribution of burned groups and a distinct tint hue.
     int  pixelateBurnSeed = 0;
 
-    Camera  cam;
+    Camera    cam;
+    VideoFile vid;                   // --video file source (alternative to cam)
+    bool      useVideo = false;      // true when --video supplied + opened OK
     GLuint  camTex = 0;
     std::vector<uint8_t> camBuf;
     bool    camReady = false;
@@ -5500,12 +5508,22 @@ int main(int argc, char** argv) {
     // Camera setup (optional). On macOS the optional --camera substring
     // routes the user past the FaceTime HD default. e.g. --camera phone
     // picks the iPhone Continuity Camera; --camera obs picks OBS Virtual.
-    const char* camMatch = g_cfg.camMatch.empty() ? nullptr : g_cfg.camMatch.c_str();
-    if (S.cam.open(640, 480, camMatch)) {
-        S.camBuf.resize(S.cam.width() * S.cam.height() * 3);
+    // --video FILE plays a movie through the engine (looped) as the External
+    // input; otherwise fall back to the camera. Either fills camBuf → camTex.
+    int srcW = 0, srcH = 0;
+    if (!g_cfg.videoPath.empty() && S.vid.open(g_cfg.videoPath)) {
+        S.useVideo = true; srcW = S.vid.width(); srcH = S.vid.height();
+        printf("[video] playing \"%s\" (%dx%d, looped) into the feedback engine\n",
+               g_cfg.videoPath.c_str(), srcW, srcH);
+    } else {
+        const char* camMatch = g_cfg.camMatch.empty() ? nullptr : g_cfg.camMatch.c_str();
+        if (S.cam.open(640, 480, camMatch)) { srcW = S.cam.width(); srcH = S.cam.height(); }
+    }
+    if (srcW > 0 && srcH > 0) {
+        S.camBuf.resize((size_t)srcW * srcH * 3);
         glGenTextures(1, &S.camTex);
         glBindTexture(GL_TEXTURE_2D, S.camTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, S.cam.width(), S.cam.height(),
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, srcW, srcH,
                      0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -5673,11 +5691,16 @@ int main(int argc, char** argv) {
             S.needClear = false;
         }
 
-        if (S.camReady && S.cam.grab(S.camBuf.data())) {
-            glBindTexture(GL_TEXTURE_2D, S.camTex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-                            S.cam.width(), S.cam.height(),
-                            GL_RGB, GL_UNSIGNED_BYTE, S.camBuf.data());
+        if (S.camReady) {
+            bool got = S.useVideo ? S.vid.grab(S.camBuf.data())
+                                  : S.cam.grab(S.camBuf.data());
+            if (got) {
+                int gw = S.useVideo ? S.vid.width()  : S.cam.width();
+                int gh = S.useVideo ? S.vid.height() : S.cam.height();
+                glBindTexture(GL_TEXTURE_2D, S.camTex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gw, gh,
+                                GL_RGB, GL_UNSIGNED_BYTE, S.camBuf.data());
+            }
         }
 
         if (!S.paused) {
